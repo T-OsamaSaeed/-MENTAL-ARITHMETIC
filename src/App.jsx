@@ -751,7 +751,7 @@ function LogoBlock({ className = '' }) {
       <img src={logo} alt="Aren Academy" />
       <div className="logo-subtitle">
         <span />
-        <strong>MENTAL ARITHMETIC</strong>
+        <strong>MENTAL ARİTMETİK</strong>
         <span />
       </div>
     </div>
