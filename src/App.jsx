@@ -33,6 +33,7 @@ import {
   loadStudentData,
   normalizeLoginName
 } from './lib/studentData';
+import { getStudentPracticeSummary, listPracticeSessions, savePracticeSession } from './lib/appwriteTracking';
 
 const THEME_COLORS = ['#071f46', '#0b2147', '#ffffff', '#edf2f8'];
 const LEGACY_STUDENT_NAME_STORAGE_KEY = 'aren-academy-student-name';
@@ -40,6 +41,12 @@ const LEGACY_STUDENT_PROFILES_STORAGE_KEY = 'aren-academy-student-profiles';
 const LEGACY_ACTIVE_STUDENT_STORAGE_KEY = 'aren-academy-active-student-id';
 const LOGGED_STUDENT_STORAGE_KEY = 'aren_logged_student';
 const SAVED_STUDENTS_STORAGE_KEY = 'aren_saved_students';
+const EMPTY_PRACTICE_STATS = {
+  points: 0,
+  attempts: 0,
+  correct: 0,
+  completedSets: 0
+};
 
 const extractStudentLevels = (source = {}) =>
   STUDENT_LEVEL_KEYS.reduce((levels, key) => {
@@ -47,18 +54,45 @@ const extractStudentLevels = (source = {}) =>
     return levels;
   }, {});
 
+const normalizePracticeStats = (practice = {}) => ({
+  points: Number(practice?.points) || 0,
+  attempts: Number(practice?.attempts) || 0,
+  correct: Number(practice?.correct) || 0,
+  completedSets: Number(practice?.completedSets) || 0
+});
+
+const normalizePracticeByLevel = (practiceByLevel = {}) =>
+  Object.entries(practiceByLevel || {}).reduce((levels, [levelName, practice]) => {
+    const normalizedLevelName = String(levelName || '').trim();
+    if (normalizedLevelName) levels[normalizedLevelName] = normalizePracticeStats(practice);
+    return levels;
+  }, {});
+
+const mergePracticeStats = (currentPractice, nextPractice) => ({
+  points: Math.max(Number(currentPractice?.points) || 0, Number(nextPractice?.points) || 0),
+  attempts: Math.max(Number(currentPractice?.attempts) || 0, Number(nextPractice?.attempts) || 0),
+  correct: Math.max(Number(currentPractice?.correct) || 0, Number(nextPractice?.correct) || 0),
+  completedSets: Math.max(Number(currentPractice?.completedSets) || 0, Number(nextPractice?.completedSets) || 0)
+});
+
+const mergePracticeByLevel = (currentPracticeByLevel = {}, nextPracticeByLevel = {}) => {
+  const mergedPracticeByLevel = normalizePracticeByLevel(currentPracticeByLevel);
+
+  Object.entries(normalizePracticeByLevel(nextPracticeByLevel)).forEach(([levelName, practice]) => {
+    mergedPracticeByLevel[levelName] = mergePracticeStats(mergedPracticeByLevel[levelName], practice);
+  });
+
+  return mergedPracticeByLevel;
+};
+
 const createStudentProfile = (name) => ({
   id: `student-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   name,
   loginName: normalizeLoginName(name),
   source: 'local',
   levels: {},
-  practice: {
-    points: 0,
-    attempts: 0,
-    correct: 0,
-    completedSets: 0
-  },
+  practice: EMPTY_PRACTICE_STATS,
+  practiceByLevel: {},
   locks: {}
 });
 
@@ -71,12 +105,8 @@ const normalizeStudentProfile = (profile) => {
     loginName: normalizeLoginName(profile?.loginName || profile?.login_name || profile?.name || profile?.student_name),
     source: profile?.source || 'csv',
     levels: extractStudentLevels(levelsSource),
-    practice: {
-      points: Number(profile?.practice?.points) || 0,
-      attempts: Number(profile?.practice?.attempts) || 0,
-      correct: Number(profile?.practice?.correct) || 0,
-      completedSets: Number(profile?.practice?.completedSets) || 0
-    },
+    practice: normalizePracticeStats(profile?.practice),
+    practiceByLevel: normalizePracticeByLevel(profile?.practiceByLevel || profile?.practice_by_level),
     locks: profile?.locks && typeof profile.locks === 'object' ? profile.locks : {}
   };
 };
@@ -90,12 +120,8 @@ const toLoggedStudentRecord = (profile) => ({
 const toSavedStudentRecord = (profile) => ({
   id: profile.id,
   ...toLoggedStudentRecord(profile),
-  practice: profile.practice || {
-    points: 0,
-    attempts: 0,
-    correct: 0,
-    completedSets: 0
-  }
+  practice: normalizePracticeStats(profile.practice),
+  practiceByLevel: normalizePracticeByLevel(profile.practiceByLevel)
 });
 
 const dedupeProfiles = (profiles) => {
@@ -189,13 +215,26 @@ const createProfileFromMatrix = (row, typedName, existingProfile) => {
     loginName,
     source: 'csv',
     levels: extractStudentLevels(row),
-    practice: existingProfile?.practice || {
-      points: 0,
-      attempts: 0,
-      correct: 0,
-      completedSets: 0
-    },
+    practice: normalizePracticeStats(existingProfile?.practice),
+    practiceByLevel: normalizePracticeByLevel(existingProfile?.practiceByLevel),
     locks: existingProfile?.locks || {}
+  };
+};
+
+const mergePracticeSummaryIntoProfile = (profile, summary) => {
+  if (!summary || Number(summary.completedSets) <= 0) return profile;
+
+  const summaryPractice = {
+    points: Number(summary.total_correct) || 0,
+    attempts: Number(summary.total_questions) || 0,
+    correct: Number(summary.total_correct) || 0,
+    completedSets: Number(summary.completedSets) || 0
+  };
+
+  return {
+    ...profile,
+    practice: mergePracticeStats(profile.practice, summaryPractice),
+    practiceByLevel: mergePracticeByLevel(profile.practiceByLevel, summary.progressByLevel)
   };
 };
 
@@ -676,6 +715,129 @@ const levelNames = Object.fromEntries(
   menuFolders.flatMap((folder) => folder.levels.map((level) => [level.id, level.label.replace(/^\d+\.\s*/, '')]))
 );
 const levelsById = Object.fromEntries(menuFolders.flatMap((folder) => folder.levels.map((level) => [level.id, level])));
+
+const getWeekStart = () => {
+  const start = new Date();
+  const daysSinceMonday = (start.getDay() + 6) % 7;
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - daysSinceMonday);
+  return start;
+};
+
+const ADMIN_REPORT_FILTERS = [
+  { id: 'this-week', label: 'Bu Hafta' },
+  { id: 'last-week', label: 'Geçen Hafta' },
+  { id: 'all-time', label: 'Tüm Zamanlar' }
+];
+
+const getReportDateRange = (filter) => {
+  if (filter === 'all-time') return { start: null, end: null };
+
+  const currentWeekStart = getWeekStart();
+  const start = new Date(currentWeekStart);
+  const end = new Date(currentWeekStart);
+
+  if (filter === 'last-week') {
+    start.setDate(start.getDate() - 7);
+  } else {
+    end.setDate(end.getDate() + 7);
+  }
+
+  return { start, end };
+};
+
+const formatPracticeDate = (value) => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Henüz yok';
+
+  return new Intl.DateTimeFormat('tr-TR', {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  }).format(date);
+};
+
+const formatLevelSummary = (level) => (level ? `${level.levelName} (${level.successRate}%)` : 'Henüz yok');
+
+const buildPracticeReports = (sessions = [], filter = 'this-week') => {
+  const { start, end } = getReportDateRange(filter);
+  const reports = new Map();
+
+  sessions.forEach((session) => {
+    const practicedAtValue = session.practiced_at || session.$createdAt;
+    const practicedAt = new Date(practicedAtValue);
+    if (Number.isNaN(practicedAt.getTime())) return;
+    if (start && practicedAt < start) return;
+    if (end && practicedAt >= end) return;
+
+    const studentName = String(session.student_name || 'Unknown Student');
+    const totalQuestions = Number(session.total_questions) || 0;
+    const correctAnswers = Number(session.correct_answers) || 0;
+    const savedWrongAnswers = Number(session.wrong_answers);
+    const wrongAnswers = Number.isFinite(savedWrongAnswers) ? savedWrongAnswers : Math.max(totalQuestions - correctAnswers, 0);
+    const levelName = String(session.level_name || 'Unknown Level');
+
+    const currentReport = reports.get(studentName) || {
+      studentName,
+      totalQuestions: 0,
+      correctAnswers: 0,
+      wrongAnswers: 0,
+      levels: new Map(),
+      lastPracticeDate: null
+    };
+
+    currentReport.totalQuestions += totalQuestions;
+    currentReport.correctAnswers += correctAnswers;
+    currentReport.wrongAnswers += wrongAnswers;
+
+    const currentLevel = currentReport.levels.get(levelName) || {
+      levelName,
+      totalQuestions: 0,
+      correctAnswers: 0,
+      wrongAnswers: 0
+    };
+
+    currentLevel.totalQuestions += totalQuestions;
+    currentLevel.correctAnswers += correctAnswers;
+    currentLevel.wrongAnswers += wrongAnswers;
+    currentReport.levels.set(levelName, currentLevel);
+
+    if (!currentReport.lastPracticeDate || practicedAt > currentReport.lastPracticeDate) {
+      currentReport.lastPracticeDate = practicedAt;
+    }
+
+    reports.set(studentName, currentReport);
+  });
+
+  return Array.from(reports.values())
+    .map((report) => {
+      const levelReports = Array.from(report.levels.values())
+        .map((level) => ({
+          ...level,
+          successRate: level.totalQuestions > 0 ? Math.round((level.correctAnswers / level.totalQuestions) * 100) : 0
+        }))
+        .sort((a, b) => b.totalQuestions - a.totalQuestions || a.levelName.localeCompare(b.levelName, 'tr'));
+      const practicedLevels = levelReports.filter((level) => level.totalQuestions > 0);
+      const strongestLevel = practicedLevels
+        .slice()
+        .sort((a, b) => b.successRate - a.successRate || b.totalQuestions - a.totalQuestions || a.levelName.localeCompare(b.levelName, 'tr'))[0];
+      const weakestLevel = practicedLevels
+        .slice()
+        .sort((a, b) => a.successRate - b.successRate || b.totalQuestions - a.totalQuestions || a.levelName.localeCompare(b.levelName, 'tr'))[0];
+      const hasSingleLevel = practicedLevels.length === 1;
+
+      return {
+        ...report,
+        levelReports,
+        successRate: report.totalQuestions > 0 ? Math.round((report.correctAnswers / report.totalQuestions) * 100) : 0,
+        lastPracticeLabel: formatPracticeDate(report.lastPracticeDate),
+        primaryLevelLabel: hasSingleLevel ? 'En çok çalışılan seviye' : 'Güçlü Seviye',
+        primaryLevelValue: formatLevelSummary(strongestLevel),
+        secondaryLevelLabel: hasSingleLevel ? 'Geliştirilecek alan' : 'Zorlandığı Seviye',
+        secondaryLevelValue: formatLevelSummary(weakestLevel)
+      };
+    })
+    .sort((a, b) => (b.lastPracticeDate?.getTime() || 0) - (a.lastPracticeDate?.getTime() || 0));
+};
 
 const SOROBAN_PLACE_VALUES = [1000000, 100000, 10000, 1000, 100, 10, 1];
 const SOROBAN_RODS = SOROBAN_PLACE_VALUES.length;
@@ -1225,6 +1387,9 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [loginStatus, setLoginStatus] = useState('idle');
   const [appDialog, setAppDialog] = useState(null);
+  const [adminSessions, setAdminSessions] = useState([]);
+  const [adminStatus, setAdminStatus] = useState('idle');
+  const [adminReportFilter, setAdminReportFilter] = useState('this-week');
 
   const playSound = useFriendlySounds(false);
   const timeoutRef = useRef(null);
@@ -1234,7 +1399,6 @@ export default function App() {
   const progress = numbers.length > 0 ? Math.max(0, ((currentIndex + 1) / numbers.length) * 100) : 0;
   const activeStudent = useMemo(() => studentProfiles.find((profile) => profile.id === activeStudentId) || null, [activeStudentId, studentProfiles]);
   const studentName = activeStudent?.name || 'Öğrenci';
-  const practiceStats = activeStudent?.practice || { points: 0, attempts: 0, correct: 0, completedSets: 0 };
   const studentLevels = activeStudent?.levels || {};
   const isSorobanLocked = false;
   const isPracticeLocked = false;
@@ -1244,12 +1408,21 @@ export default function App() {
   }, [settings.level]);
   const selectedLevelDefinition = levelsById[settings.level] || levelsById['1'];
   const selectedLevelLocked = selectedLevelDefinition ? isLevelLocked(studentLevels, selectedLevelDefinition.levelKey) : false;
+  const practiceStats = normalizePracticeStats(activeStudent?.practiceByLevel?.[selectedLevel]);
+  const adminPracticeReports = useMemo(() => buildPracticeReports(adminSessions, adminReportFilter), [adminReportFilter, adminSessions]);
 
   const clearTimers = useCallback(() => {
     if (timeoutRef.current) window.clearTimeout(timeoutRef.current);
     if (intervalRef.current) window.clearInterval(intervalRef.current);
     timeoutRef.current = null;
     intervalRef.current = null;
+  }, []);
+
+  const loadAdminPracticeSessions = useCallback(async () => {
+    setAdminStatus('loading');
+    const sessions = await listPracticeSessions();
+    if (sessions) setAdminSessions(sessions);
+    setAdminStatus(sessions ? 'ready' : 'error');
   }, []);
 
   useEffect(() => {
@@ -1261,6 +1434,12 @@ export default function App() {
       saveStudentProfiles(initialStudentDataRef.current.profiles);
     }
   }, []);
+
+  useEffect(() => {
+    if (section === 'admin') {
+      void loadAdminPracticeSessions();
+    }
+  }, [loadAdminPracticeSessions, section]);
 
   const syncProfilesWithStudentRows = useCallback(
     (students = []) => {
@@ -1389,15 +1568,25 @@ export default function App() {
         ...createProfileFromMatrix(matrixResult.row, profile.name, profile),
         id: profile.id
       };
+      const practiceSummary = await getStudentPracticeSummary(refreshedProfile.name);
+      const refreshedProfileWithProgress = mergePracticeSummaryIntoProfile(refreshedProfile, practiceSummary);
       const nextProfiles = dedupeProfiles(
-        studentProfiles.map((studentProfile) => (studentProfile.id === profileId ? refreshedProfile : studentProfile))
+        studentProfiles.map((studentProfile) => (studentProfile.id === profileId ? refreshedProfileWithProgress : studentProfile))
       );
 
       setStudentProfiles(nextProfiles);
       saveStudentProfiles(nextProfiles);
-      activateStudentProfile(refreshedProfile);
+      activateStudentProfile(refreshedProfileWithProgress);
     } catch {
-      activateStudentProfile(profile);
+      const practiceSummary = await getStudentPracticeSummary(profile.name);
+      const profileWithProgress = mergePracticeSummaryIntoProfile(profile, practiceSummary);
+      const nextProfiles = dedupeProfiles(
+        studentProfiles.map((studentProfile) => (studentProfile.id === profileId ? profileWithProgress : studentProfile))
+      );
+
+      setStudentProfiles(nextProfiles);
+      saveStudentProfiles(nextProfiles);
+      activateStudentProfile(profileWithProgress);
     } finally {
       setLoginStatus('idle');
     }
@@ -1452,6 +1641,17 @@ export default function App() {
 
   const handleStudentSubmit = async (event) => {
     event.preventDefault();
+    if (nameDraft === 'admin47') {
+      clearTimers();
+      saveLoggedStudentProfile(null);
+      setActiveStudentId('');
+      setNameDraft('');
+      setLoginError('');
+      setSection('admin');
+      playSound('pop');
+      return;
+    }
+
     const nextName = nameDraft.trim();
     if (!nextName) return;
 
@@ -1470,10 +1670,12 @@ export default function App() {
       }
 
       const nextProfile = createProfileFromMatrix(matrixResult.row, nextName, existingProfile);
+      const practiceSummary = await getStudentPracticeSummary(nextProfile.name);
+      const nextProfileWithProgress = mergePracticeSummaryIntoProfile(nextProfile, practiceSummary);
       const nextProfiles = dedupeProfiles(
         existingProfile
-          ? studentProfiles.map((profile) => (profile.id === existingProfile.id || profile.loginName === nextProfile.loginName ? { ...nextProfile, id: existingProfile.id } : profile))
-          : [...studentProfiles, nextProfile]
+          ? studentProfiles.map((profile) => (profile.id === existingProfile.id || profile.loginName === nextProfileWithProgress.loginName ? { ...nextProfileWithProgress, id: existingProfile.id } : profile))
+          : [...studentProfiles, nextProfileWithProgress]
       );
 
       setStudentProfiles(nextProfiles);
@@ -1497,14 +1699,26 @@ export default function App() {
       const nextProfiles = currentProfiles.map((profile) => {
         if (profile.id !== activeStudentId) return profile;
 
-        const currentStats = profile.practice || { points: 0, attempts: 0, correct: 0, completedSets: 0 };
+        const currentStats = normalizePracticeStats(profile.practice);
+        const currentLevelStats = normalizePracticeStats(profile.practiceByLevel?.[selectedLevel]);
+        const nextLevelStats = {
+          points: currentLevelStats.points + rewardPoints,
+          attempts: currentLevelStats.attempts + 1,
+          correct: currentLevelStats.correct + (isCorrect ? 1 : 0),
+          completedSets: currentLevelStats.completedSets + 1
+        };
+
         return {
           ...profile,
           practice: {
-            points: (Number(currentStats.points) || 0) + rewardPoints,
-            attempts: (Number(currentStats.attempts) || 0) + 1,
-            correct: (Number(currentStats.correct) || 0) + (isCorrect ? 1 : 0),
-            completedSets: (Number(currentStats.completedSets) || 0) + 1
+            points: currentStats.points + rewardPoints,
+            attempts: currentStats.attempts + 1,
+            correct: currentStats.correct + (isCorrect ? 1 : 0),
+            completedSets: currentStats.completedSets + 1
+          },
+          practiceByLevel: {
+            ...normalizePracticeByLevel(profile.practiceByLevel),
+            [selectedLevel]: nextLevelStats
           }
         };
       });
@@ -1579,6 +1793,10 @@ export default function App() {
 
     setWasCorrect(isCorrect);
     const rewardPoints = isCorrect ? activePracticeCount || Number.parseInt(settings.count, 10) || 0 : 0;
+    const totalQuestions = (Number(practiceStats.attempts) || 0) + 1;
+    const correctAnswers = (Number(practiceStats.correct) || 0) + (isCorrect ? 1 : 0);
+    const wrongAnswers = totalQuestions - correctAnswers;
+    const successRate = totalQuestions > 0 ? Math.round((correctAnswers / totalQuestions) * 100) : 0;
     updateActiveStudentPracticeStats(rewardPoints, isCorrect);
     setPracticeReward(isCorrect && rewardPoints > 0 ? { points: rewardPoints } : null);
 
@@ -1588,6 +1806,17 @@ export default function App() {
     } else {
       playSound('wrong');
     }
+
+    void savePracticeSession({
+      student_name: activeStudent?.name || 'Unknown Student',
+      level_name: selectedLevel || 'Unknown Level',
+      total_questions: totalQuestions,
+      correct_answers: correctAnswers,
+      wrong_answers: wrongAnswers,
+      success_rate: successRate,
+      time_spent: 0,
+      practiced_at: new Date().toISOString()
+    });
 
     setView('result');
   };
@@ -1643,12 +1872,14 @@ export default function App() {
         ? 'trainer--entry trainer--profiles'
         : section === 'dashboard'
           ? 'trainer--entry trainer--dashboard'
-          : '';
+          : section === 'admin'
+            ? 'trainer--admin'
+            : '';
 
   return (
     <PageBackground>
       <MainCard className={trainerClassName}>
-        {section !== 'login' && section !== 'profiles' && section !== 'dashboard' && <AppHeader onHome={() => handleSectionChange('dashboard')} studentName={studentName} />}
+        {section !== 'login' && section !== 'profiles' && section !== 'dashboard' && section !== 'admin' && <AppHeader onHome={() => handleSectionChange('dashboard')} studentName={studentName} />}
 
         <div className="trainer-body">
           {section === 'login' ? (
@@ -1730,6 +1961,130 @@ export default function App() {
                 <OptionCard icon={Calculator} title="Soroban" subtitle="Boncuklarla sayı gösterme" locked={isSorobanLocked} onClick={() => !isSorobanLocked && handleSectionChange('abacus')} />
                 <OptionCard icon={BookOpen} title="Antrenman" subtitle="Mental aritmetik çalışması" locked={isPracticeLocked} onClick={() => !isPracticeLocked && handleSectionChange('practice')} />
               </div>
+            </div>
+          ) : section === 'admin' ? (
+            <div className="admin-view">
+              <div className="admin-header">
+                <div className="admin-heading">
+                  <span className="brand-kicker">Admin Paneli</span>
+                  <h2>Çalışma Raporu</h2>
+                  <p>Appwrite practice_sessions kayıtları</p>
+                </div>
+
+                <div className="admin-actions">
+                  <button className="admin-refresh-button" onClick={loadAdminPracticeSessions} disabled={adminStatus === 'loading'} type="button">
+                    <RefreshCw size={18} />
+                    {adminStatus === 'loading' ? 'Yükleniyor' : 'Yenile'}
+                  </button>
+                  <button className="dashboard-logout-button admin-logout-button" onClick={handleLogout} type="button">
+                    <LogOut size={18} />
+                    Çıkış
+                  </button>
+                </div>
+              </div>
+
+              <div className="admin-filter-bar" aria-label="Rapor dönemi">
+                {ADMIN_REPORT_FILTERS.map((filter) => (
+                  <button
+                    className={adminReportFilter === filter.id ? 'is-selected' : ''}
+                    key={filter.id}
+                    onClick={() => setAdminReportFilter(filter.id)}
+                    type="button"
+                    aria-pressed={adminReportFilter === filter.id}
+                  >
+                    {filter.label}
+                  </button>
+                ))}
+              </div>
+
+              {adminStatus === 'error' ? (
+                <div className="admin-empty-card" role="status">
+                  Rapor yüklenemedi. Appwrite izinlerini kontrol edin.
+                </div>
+              ) : adminStatus === 'loading' && adminSessions.length === 0 ? (
+                <div className="admin-empty-card" role="status">
+                  Rapor yükleniyor...
+                </div>
+              ) : adminPracticeReports.length > 0 ? (
+                <div className="admin-report-list" aria-label="Öğrenci raporu">
+                  {adminPracticeReports.map((report) => (
+                    <article className="admin-report-card" key={report.studentName}>
+                      <div className="admin-report-topline">
+                        <div>
+                          <span>Öğrenci</span>
+                          <h3>{report.studentName}</h3>
+                        </div>
+                        <div className="admin-success-rate">
+                          <span>Başarı</span>
+                          <strong>{report.successRate}%</strong>
+                        </div>
+                      </div>
+
+                      <div className="admin-report-stats">
+                        <span>
+                          <strong>{report.totalQuestions}</strong>
+                          <small>Toplam Soru</small>
+                        </span>
+                        <span>
+                          <strong>{report.correctAnswers}</strong>
+                          <small>Doğru</small>
+                        </span>
+                        <span>
+                          <strong>{report.wrongAnswers}</strong>
+                          <small>Yanlış</small>
+                        </span>
+                      </div>
+
+                      <div className="admin-level-insights">
+                        <p>
+                          <strong>{report.primaryLevelLabel}</strong>
+                          <span>{report.primaryLevelValue}</span>
+                        </p>
+                        <p>
+                          <strong>{report.secondaryLevelLabel}</strong>
+                          <span>{report.secondaryLevelValue}</span>
+                        </p>
+                      </div>
+
+                      <div className="admin-level-list" aria-label={`${report.studentName} seviye takibi`}>
+                        {report.levelReports.map((level) => (
+                          <div className="admin-level-row" key={level.levelName}>
+                            <div className="admin-level-name">
+                              <strong>{level.levelName}</strong>
+                              <span>{level.successRate}% başarı</span>
+                            </div>
+                            <div className="admin-level-stats">
+                              <span>
+                                <strong>{level.totalQuestions}</strong>
+                                <small>Soru</small>
+                              </span>
+                              <span>
+                                <strong>{level.correctAnswers}</strong>
+                                <small>Doğru</small>
+                              </span>
+                              <span>
+                                <strong>{level.wrongAnswers}</strong>
+                                <small>Yanlış</small>
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="admin-report-meta">
+                        <p>
+                          <strong>Son çalışma</strong>
+                          <span>{report.lastPracticeLabel}</span>
+                        </p>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <div className="admin-empty-card" role="status">
+                  Bu dönem için henüz çalışma kaydı yok.
+                </div>
+              )}
             </div>
           ) : section === 'practice' ? (
             <>

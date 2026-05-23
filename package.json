@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "^5.0.0",
+    "appwrite": "^25.2.0",
     "canvas-confetti": "^1.9.3",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
